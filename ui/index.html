@@ -75,6 +75,40 @@
       border: 1px solid rgba(255, 255, 255, 0.08);
       background: #070a11;
     }
+    .threshold-form label {
+      display: flex;
+      flex-direction: column;
+      font-size: 0.85rem;
+      margin-bottom: 0.5rem;
+      gap: 0.3rem;
+    }
+    .threshold-form input {
+      padding: 0.4rem;
+      border-radius: 0.4rem;
+      border: 1px solid rgba(255,255,255,0.2);
+      background: rgba(7, 10, 17, 0.9);
+      color: inherit;
+    }
+    .threshold-form button {
+      padding: 0.45rem 0.8rem;
+      border-radius: 0.4rem;
+      border: none;
+      background: #238636;
+      color: #fff;
+      cursor: pointer;
+      font-weight: 600;
+      margin-top: 0.3rem;
+    }
+    .threshold-form button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+    .status-text {
+      font-size: 0.8rem;
+      min-height: 1rem;
+      margin-top: 0.4rem;
+      opacity: 0.85;
+    }
   </style>
 </head>
 <body>
@@ -115,6 +149,25 @@
       <div class="metric-label">Section Trigger</div>
       <div><span class="status-dot" id="section-dot"></span><span id="section-trigger">Waiting...</span></div>
     </div>
+    <div class="card">
+      <div class="metric-label">Live Thresholds</div>
+      <form id="threshold-form" class="threshold-form">
+        <label>
+          Silence RMS Threshold
+          <input type="number" step="0.001" min="0" max="0.2" id="silence-threshold-input" />
+        </label>
+        <label>
+          Speech Ratio Threshold
+          <input type="number" step="0.01" min="0" max="1" id="speech-threshold-input" />
+        </label>
+        <label>
+          Music Score Threshold
+          <input type="number" step="0.01" min="0" max="1" id="music-threshold-input" />
+        </label>
+        <button type="submit" id="threshold-submit">Apply</button>
+        <div class="status-text" id="threshold-status"></div>
+      </form>
+    </div>
   </div>
   <div class="card" style="margin-top: 1.5rem;">
     <div class="metric-label">Waveform (time-domain)</div>
@@ -124,12 +177,31 @@
   <pre id="json-view">Waiting for data...</pre>
 
   <script>
-    const FRAME_INTERVAL_MS = 1000 / 60;
+    const STATE_INTERVAL_MS = 600;
+    const WAVEFORM_INTERVAL_MS = 1000 / 30;
+    const WAVEFORM_POINTS = 1024;
+    const waveformCanvas = document.getElementById('waveform');
+    const waveformCtx = waveformCanvas.getContext('2d');
+    const thresholdForm = document.getElementById('threshold-form');
+    const thresholdInputs = {
+      silence: document.getElementById('silence-threshold-input'),
+      speech: document.getElementById('speech-threshold-input'),
+      music: document.getElementById('music-threshold-input'),
+    };
+    const thresholdStatus = document.getElementById('threshold-status');
+    const thresholdSubmit = document.getElementById('threshold-submit');
 
     async function fetchState() {
       const response = await fetch('state', { cache: 'no-store' });
       if (!response.ok) throw new Error('Failed to fetch state');
       return response.json();
+    }
+
+    async function fetchWaveform(points = WAVEFORM_POINTS) {
+      const response = await fetch(`waveform?points=${points}`, { cache: 'no-store' });
+      if (!response.ok) throw new Error('Failed to fetch waveform');
+      const buffer = await response.arrayBuffer();
+      return new Float32Array(buffer);
     }
 
     function formatNumber(value, digits = 2) {
@@ -139,28 +211,72 @@
       return Number(value).toFixed(digits);
     }
 
+    function setInputValue(input, value, digits = 3) {
+      if (!input) return;
+      if (document.activeElement === input) return;
+      if (value === undefined || value === null) {
+        input.value = '';
+        return;
+      }
+      input.value = Number(value).toFixed(digits);
+    }
+
+    function updateThresholdInputs(thresholds) {
+      if (!thresholds) return;
+      setInputValue(thresholdInputs.silence, thresholds.silence_rms, 3);
+      setInputValue(thresholdInputs.speech, thresholds.speech_ratio, 2);
+      setInputValue(thresholdInputs.music, thresholds.music_score, 2);
+    }
+
+    async function submitThresholds(event) {
+      event.preventDefault();
+      if (!thresholdForm) return;
+      const payload = {};
+      const silence = parseFloat(thresholdInputs.silence?.value ?? '');
+      const speech = parseFloat(thresholdInputs.speech?.value ?? '');
+      const music = parseFloat(thresholdInputs.music?.value ?? '');
+      if (!Number.isNaN(silence)) payload.silence_rms = silence;
+      if (!Number.isNaN(speech)) payload.speech_ratio = speech;
+      if (!Number.isNaN(music)) payload.music_score = music;
+      try {
+        if (thresholdSubmit) thresholdSubmit.disabled = true;
+        if (thresholdStatus) thresholdStatus.textContent = 'Saving...';
+        const response = await fetch('config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!response.ok) throw new Error('Update failed');
+        const data = await response.json();
+        updateThresholdInputs(data.thresholds);
+        if (thresholdStatus) thresholdStatus.textContent = 'Updated';
+      } catch (err) {
+        if (thresholdStatus) thresholdStatus.textContent = `Error: ${err.message ?? err}`;
+      } finally {
+        if (thresholdSubmit) thresholdSubmit.disabled = false;
+      }
+    }
+
     function drawWaveform(points) {
-      const canvas = document.getElementById('waveform');
-      const ctx = canvas.getContext('2d');
-      const width = canvas.width;
-      const height = canvas.height;
-      ctx.clearRect(0, 0, width, height);
-      ctx.strokeStyle = '#58a6ff';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
+      const width = waveformCanvas.width;
+      const height = waveformCanvas.height;
+      waveformCtx.clearRect(0, 0, width, height);
+      waveformCtx.strokeStyle = '#58a6ff';
+      waveformCtx.lineWidth = 2;
+      waveformCtx.beginPath();
       const mid = height / 2;
-      if (!points || !points.length) {
-        ctx.moveTo(0, mid);
-        ctx.lineTo(width, mid);
+      if (!points || points.length <= 1) {
+        waveformCtx.moveTo(0, mid);
+        waveformCtx.lineTo(width, mid);
       } else {
         for (let i = 0; i < points.length; i++) {
           const x = (i / (points.length - 1)) * width;
           const y = mid - points[i] * mid;
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          if (i === 0) waveformCtx.moveTo(x, y);
+          else waveformCtx.lineTo(x, y);
         }
       }
-      ctx.stroke();
+      waveformCtx.stroke();
     }
 
     function updateUI(state) {
@@ -186,7 +302,7 @@
       document.getElementById('beat-times').textContent = beats;
       const jsonView = document.getElementById('json-view');
       jsonView.textContent = JSON.stringify(state, null, 2);
-      drawWaveform(state.waveform || []);
+      updateThresholdInputs(state.thresholds);
 
       const triggered = Boolean(state.trigger_events?.section_changed);
       const dot = document.getElementById('section-dot');
@@ -200,7 +316,7 @@
       }
     }
 
-    async function pollLoop() {
+    async function pollStateLoop() {
       while (true) {
         const start = performance.now();
         try {
@@ -210,12 +326,31 @@
           console.error(err);
         }
         const elapsed = performance.now() - start;
-        const wait = Math.max(0, FRAME_INTERVAL_MS - elapsed);
+        const wait = Math.max(0, STATE_INTERVAL_MS - elapsed);
         await new Promise((resolve) => setTimeout(resolve, wait));
       }
     }
 
-    pollLoop();
+    async function waveformLoop() {
+      while (true) {
+        const start = performance.now();
+        try {
+          const waveform = await fetchWaveform();
+          drawWaveform(waveform);
+        } catch (err) {
+          console.error(err);
+        }
+        const elapsed = performance.now() - start;
+        const wait = Math.max(0, WAVEFORM_INTERVAL_MS - elapsed);
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
+
+    pollStateLoop();
+    waveformLoop();
+    if (thresholdForm) {
+      thresholdForm.addEventListener('submit', submitThresholds);
+    }
   </script>
 </body>
 </html>

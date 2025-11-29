@@ -13,10 +13,12 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Deque, Dict, Optional
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import sounddevice as sd
 import librosa
+import webrtcvad
 
 
 @dataclass
@@ -64,6 +66,29 @@ class RollingAudioBuffer:
                 return np.array([], dtype=np.float32)
             return np.concatenate(list(self._chunks))
 
+    def get_recent_samples(self, sample_count: int) -> np.ndarray:
+        """Return the most recent sample_count samples without disturbing the buffer."""
+        if sample_count <= 0:
+            return np.array([], dtype=np.float32)
+        with self._lock:
+            if not self._chunks:
+                return np.array([], dtype=np.float32)
+            if sample_count >= self._sample_count:
+                return np.concatenate(list(self._chunks))
+            needed = sample_count
+            segments: list[np.ndarray] = []
+            for chunk in reversed(self._chunks):
+                if needed <= 0:
+                    break
+                if len(chunk) >= needed:
+                    segments.append(chunk[-needed:])
+                    break
+                segments.append(chunk)
+                needed -= len(chunk)
+            if not segments:
+                return np.array([], dtype=np.float32)
+            return np.concatenate(list(reversed(segments)))
+
 
 class StateRequestHandler(BaseHTTPRequestHandler):
     """Simple handler that returns the latest audio analysis state."""
@@ -72,13 +97,30 @@ class StateRequestHandler(BaseHTTPRequestHandler):
     ui_document: bytes = b""
 
     def do_GET(self) -> None:  # noqa: D401
-        route = self.path.split("?", 1)[0].rstrip("/") or "/"
+        parsed = urlsplit(self.path)
+        route = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
         if route == "/state":
             state = self.service.get_state()  # type: ignore[attr-defined]
             payload = json.dumps(state, indent=2).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        elif route == "/waveform":
+            service = self.service  # type: ignore[attr-defined]
+            try:
+                points = int(query.get("points", [1024])[0])
+            except (ValueError, TypeError):
+                points = 1024
+            waveform = service.get_realtime_waveform(points)  # type: ignore[attr-defined]
+            payload = waveform.tobytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Point-Count", str(len(waveform)))
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -98,6 +140,45 @@ class StateRequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404, "Unknown endpoint. Try /state or /ui")
 
+    def do_POST(self) -> None:  # noqa: D401
+        parsed = urlsplit(self.path)
+        route = parsed.path.rstrip("/") or "/"
+        if route != "/config":
+            self.send_error(404, "Unknown endpoint. Use /config for updates.")
+            return
+        service = self.service  # type: ignore[attr-defined]
+        if service is None:
+            self.send_error(503, "Service not ready")
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            body = self.rfile.read(length) if length > 0 else b""
+        except Exception:  # noqa: BLE001
+            self.send_error(400, "Failed to read request body")
+            return
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:  # noqa: BLE001
+            self.send_error(400, "Invalid JSON payload")
+            return
+        updates = {
+            "silence_rms": payload.get("silence_rms"),
+            "speech_ratio": payload.get("speech_ratio"),
+            "music_score": payload.get("music_score"),
+        }
+        try:
+            thresholds = service.update_thresholds(**updates)
+        except ValueError as exc:
+            self.send_error(400, str(exc))
+            return
+        payload = json.dumps({"thresholds": thresholds}, indent=2).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def log_message(self, format: str, *args) -> None:  # noqa: D401
         # Silence default stdout logging so the JSON stream stays clean.
         return
@@ -108,13 +189,15 @@ class RealtimeBeatService:
 
     def __init__(
         self,
-        device: Optional[str],
+        device: Optional[int | str],
         settings: AudioSettings,
         http_host: str,
         http_port: Optional[int],
         stdout_updates: bool,
         analysis_interval: float,
         silence_threshold: float,
+        speech_ratio_threshold: float,
+        music_score_threshold: float,
         ui_enabled: bool,
     ) -> None:
         self.device = device
@@ -123,8 +206,8 @@ class RealtimeBeatService:
         self.http_port = http_port
         self.stdout_updates = stdout_updates
         self.analysis_interval = analysis_interval
-        self.silence_threshold = silence_threshold
         self.ui_enabled = ui_enabled
+        self.waveform_window_seconds = max(0.25, min(1.0, settings.window_seconds))
 
         self.buffer = RollingAudioBuffer(settings.sample_rate, settings.window_seconds)
         self.state_lock = threading.Lock()
@@ -134,14 +217,64 @@ class RealtimeBeatService:
             "buffer_duration_seconds": settings.window_seconds,
             "songActive": False,
             "content_type": {"label": "general", "confidence": 1.0},
+            "speech_activity": {"detected": False, "ratio": 0.0},
+            "music_activity": {"detected": False, "confidence": 0.0},
         }
         self._last_section = "unknown"
+        self._last_speech_detected = False
         self._stop_event = threading.Event()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._analysis_thread: Optional[threading.Thread] = None
         self._stream: Optional[sd.InputStream] = None
         self._last_status: Optional[str] = None
         self._device_info: Optional[dict] = None
+        self.vad = webrtcvad.Vad(2)
+        self._vad_sample_rate = 16000
+        self._vad_frame_duration_ms = 20
+        self._threshold_lock = threading.Lock()
+        self._thresholds = {
+            "silence_rms": float(silence_threshold),
+            "speech_ratio": float(speech_ratio_threshold),
+            "music_score": float(music_score_threshold),
+        }
+
+    def get_thresholds(self) -> Dict[str, float]:
+        with self._threshold_lock:
+            return dict(self._thresholds)
+
+    def update_thresholds(
+        self,
+        *,
+        silence_rms: Optional[float] = None,
+        speech_ratio: Optional[float] = None,
+        music_score: Optional[float] = None,
+    ) -> Dict[str, float]:
+        pending: Dict[str, float] = {}
+        if silence_rms is not None:
+            pending["silence_rms"] = self._normalize_threshold("silence_rms", silence_rms)
+        if speech_ratio is not None:
+            pending["speech_ratio"] = self._normalize_threshold("speech_ratio", speech_ratio)
+        if music_score is not None:
+            pending["music_score"] = self._normalize_threshold("music_score", music_score)
+        if not pending:
+            return self.get_thresholds()
+        with self._threshold_lock:
+            self._thresholds.update(pending)
+            return dict(self._thresholds)
+
+    def _normalize_threshold(self, key: str, value: float) -> float:
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid value for {key}") from exc
+        bounds = {
+            "silence_rms": (0.0, 0.2),
+            "speech_ratio": (0.05, 0.95),
+            "music_score": (0.3, 0.95),
+        }
+        low, high = bounds.get(key, (0.0, 1.0))
+        clamped = float(np.clip(numeric, low, high))
+        return clamped
 
     # ------------------------------------------------------------------
     def start(self) -> None:
@@ -204,21 +337,41 @@ class RealtimeBeatService:
             audio = self.buffer.get_audio()
             if audio.size < self.settings.sample_rate * 2:
                 continue
+            thresholds = self.get_thresholds()
+            silence_threshold = thresholds["silence_rms"]
+            speech_ratio_threshold = thresholds["speech_ratio"]
+            music_score_threshold = thresholds["music_score"]
             rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
-            content_label, content_confidence = self._classify_content(audio, rms)
-            analyze_music = content_label == "music" and rms >= self.silence_threshold
+            speech_detected, speech_ratio = self._detect_speech_activity(audio, speech_ratio_threshold)
+            music_detected, music_confidence = self._detect_music_presence(
+                audio,
+                rms,
+                silence_threshold,
+                music_score_threshold,
+            )
+            music_present = music_detected and rms >= silence_threshold
+            speech_without_music = speech_detected and not music_present
+            analyze_music = music_present
+            speech_started = speech_detected and not self._last_speech_detected
             if analyze_music:
                 bpm, beat_times = self._estimate_bpm(audio)
             else:
                 bpm, beat_times = 0.0, []
             song_active = analyze_music
-            section_label, confidence = self._label_section(audio, bpm if analyze_music else None, rms)
+            content_label = "song" if analyze_music else "general"
+            if not analyze_music and not speech_detected and rms >= silence_threshold:
+                # energetic non-music sources are still treated as general
+                content_confidence = max(0.55, 1.0 - music_confidence * 0.5)
+            elif speech_without_music:
+                content_confidence = max(0.75, 1.0 - music_confidence)
+            else:
+                content_confidence = max(0.5, music_confidence)
+            section_label, confidence = self._label_section(audio, bpm if analyze_music else None, rms, silence_threshold)
             device_snapshot = {
                 "id": self.device if self.device is not None else "default",
                 "name": self._device_info.get("name") if self._device_info else None,
                 "max_input_channels": self._device_info.get("max_input_channels") if self._device_info else None,
             }
-            waveform = self._downsample_waveform(audio)
             state = {
                 "timestamp": time.time(),
                 "sample_rate": self.settings.sample_rate,
@@ -231,20 +384,35 @@ class RealtimeBeatService:
                     "label": content_label,
                     "confidence": content_confidence,
                 },
-                "waveform": waveform,
+                "speech_activity": {
+                    "detected": speech_detected,
+                    "ratio": round(speech_ratio, 3),
+                },
+                "music_activity": {
+                    "detected": music_present,
+                    "confidence": round(music_confidence, 3),
+                },
+                "thresholds": {
+                    "silence_rms": round(silence_threshold, 4),
+                    "speech_ratio": round(speech_ratio_threshold, 3),
+                    "music_score": round(music_score_threshold, 3),
+                },
                 "section": {
                     "label": section_label,
                     "confidence": confidence,
                 },
                 "trigger_events": {
                     "section_changed": section_label != self._last_section,
+                    "speech_started": speech_started,
                 },
                 "device": device_snapshot,
                 "last_portaudio_status": self._last_status,
                 "http_endpoint": f"http://{self.http_host}:{self.http_port}/state" if self.http_port else None,
                 "analysis_interval_seconds": self.analysis_interval,
+                "waveform_endpoint": f"http://{self.http_host}:{self.http_port}/waveform" if self.http_port else None,
             }
             self._last_section = section_label
+            self._last_speech_detected = speech_detected
             with self.state_lock:
                 self._state = state
             if self.stdout_updates:
@@ -257,8 +425,8 @@ class RealtimeBeatService:
         beat_times = list(librosa.frames_to_time(beats, sr=self.settings.sample_rate))
         return bpm, beat_times
 
-    def _label_section(self, audio: np.ndarray, bpm: Optional[float], rms: float) -> tuple[str, float]:
-        if audio.size == 0 or rms < self.silence_threshold:
+    def _label_section(self, audio: np.ndarray, bpm: Optional[float], rms: float, silence_threshold: float) -> tuple[str, float]:
+        if audio.size == 0 or rms < silence_threshold:
             return "silence/ambient", 0.9
         zcr = float(np.mean(librosa.feature.zero_crossing_rate(y=audio)))
         centroid = float(np.mean(librosa.feature.spectral_centroid(y=audio, sr=self.settings.sample_rate)))
@@ -272,12 +440,48 @@ class RealtimeBeatService:
             label, confidence = "warm/melodic", 0.6
         return label, confidence
 
-    def _classify_content(self, audio: np.ndarray, rms: float) -> tuple[str, float]:
-        if audio.size == 0 or rms < self.silence_threshold * 0.5:
-            return "general", 0.95
+    def _detect_speech_activity(self, audio: np.ndarray, ratio_threshold: float) -> tuple[bool, float]:
+        if audio.size == 0:
+            return False, 0.0
+        target_sr = self._vad_sample_rate
+        frame_length = int(target_sr * self._vad_frame_duration_ms / 1000)
+        if frame_length <= 0:
+            return False, 0.0
+        try:
+            resampled = librosa.resample(audio, orig_sr=self.settings.sample_rate, target_sr=target_sr)
+        except Exception:  # noqa: BLE001
+            return False, 0.0
+        if resampled.size < frame_length:
+            return False, 0.0
+        pcm = np.clip(resampled, -1.0, 1.0)
+        pcm16 = (pcm * 32767).astype(np.int16)
+        total_frames = 0
+        speech_frames = 0
+        for start in range(0, len(pcm16) - frame_length + 1, frame_length):
+            frame = pcm16[start : start + frame_length]
+            try:
+                is_speech = self.vad.is_speech(frame.tobytes(), target_sr)
+            except Exception:  # noqa: BLE001
+                is_speech = False
+            speech_frames += 1 if is_speech else 0
+            total_frames += 1
+        if total_frames == 0:
+            return False, 0.0
+        ratio = speech_frames / total_frames
+        return ratio >= ratio_threshold, ratio
+
+    def _detect_music_presence(
+        self,
+        audio: np.ndarray,
+        rms: float,
+        silence_threshold: float,
+        music_score_threshold: float,
+    ) -> tuple[bool, float]:
+        if audio.size == 0 or rms < silence_threshold * 0.4:
+            return False, 0.5
         onset_env = librosa.onset.onset_strength(y=audio, sr=self.settings.sample_rate)
         if onset_env.size == 0:
-            return "general", 0.85
+            return False, 0.5
         onset_mean = float(np.mean(onset_env))
         onset_std = float(np.std(onset_env))
         rhythmic_variation = onset_std / (onset_mean + 1e-6)
@@ -287,22 +491,30 @@ class RealtimeBeatService:
         def _score(value: float, low: float, high: float) -> float:
             return float(np.clip((value - low) / (high - low + 1e-9), 0.0, 1.0))
 
-        rhythmic_score = _score(onset_mean, 0.05, 0.4)
-        variation_score = _score(rhythmic_variation, 0.15, 0.6)
-        tonal_score = float(np.clip((0.5 - spectral_flatness) / 0.5, 0.0, 1.0))
-        zcr_score = float(np.clip((0.3 - zcr) / 0.3, 0.0, 1.0))
-        music_score = 0.4 * rhythmic_score + 0.2 * variation_score + 0.2 * tonal_score + 0.2 * zcr_score
-        label = "music" if music_score >= 0.5 else "general"
-        confidence = 0.5 + abs(music_score - 0.5)
-        return label, float(np.clip(confidence, 0.5, 1.0))
+        rhythmic_score = _score(onset_mean, 0.04, 0.35)
+        variation_score = _score(rhythmic_variation, 0.1, 0.55)
+        tonal_score = float(np.clip((0.55 - spectral_flatness) / 0.55, 0.0, 1.0))
+        zcr_score = float(np.clip((0.32 - zcr) / 0.32, 0.0, 1.0))
+        music_score = 0.45 * rhythmic_score + 0.2 * variation_score + 0.2 * tonal_score + 0.15 * zcr_score
+        confidence = float(np.clip(0.5 + abs(music_score - 0.5), 0.5, 1.0))
+        return music_score >= music_score_threshold, confidence
+
+    def get_realtime_waveform(self, target_points: int = 1024) -> np.ndarray:
+        """Return a fresh waveform snapshot for UI polling."""
+        sample_window = int(self.settings.sample_rate * self.waveform_window_seconds)
+        recent = self.buffer.get_recent_samples(sample_window)
+        return self._downsample_waveform_array(recent, target_points)
 
     def _downsample_waveform(self, audio: np.ndarray, target_points: int = 1024) -> list[float]:
-        if audio.size == 0:
-            return []
+        return self._downsample_waveform_array(audio, target_points).astype(float).tolist()
+
+    def _downsample_waveform_array(self, audio: np.ndarray, target_points: int = 1024) -> np.ndarray:
+        if audio.size == 0 or target_points <= 0:
+            return np.array([], dtype=np.float32)
         if audio.size <= target_points:
-            return audio.astype(float).tolist()
+            return audio.astype(np.float32)
         stride = np.linspace(0, audio.size - 1, target_points, dtype=int)
-        return audio[stride].astype(float).tolist()
+        return audio[stride].astype(np.float32)
 
     def _resolve_device(self):
         try:
@@ -354,7 +566,10 @@ def list_input_devices() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Realtime BPM and section metadata service")
-    parser.add_argument("--device", help="Input device id or name. Defaults to system default.")
+    parser.add_argument(
+        "--device",
+        help="Input device index (from --list-devices) or exact name. Defaults to the system default.",
+    )
     parser.add_argument("--sample-rate", type=int, default=44100, help="Sample rate in Hz")
     parser.add_argument("--block-size", type=int, default=2048, help="Buffer size per audio callback")
     parser.add_argument("--analysis-window", type=float, default=12.0, help="Seconds of audio kept for analysis")
@@ -364,6 +579,18 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.01,
         help="RMS threshold used to consider the song active (values below are treated as silence)",
+    )
+    parser.add_argument(
+        "--speech-ratio-threshold",
+        type=float,
+        default=0.2,
+        help="Minimum VAD ratio required to consider speech active",
+    )
+    parser.add_argument(
+        "--music-score-threshold",
+        type=float,
+        default=0.45,
+        help="Minimum heuristic score to consider music present",
     )
     parser.add_argument(
         "--disable-ui",
@@ -377,6 +604,18 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def normalize_device_arg(device: Optional[str]) -> Optional[int | str]:
+    if device is None:
+        return None
+    trimmed = device.strip()
+    if not trimmed:
+        return None
+    try:
+        return int(trimmed)
+    except ValueError:
+        return trimmed
+
+
 def main() -> None:
     args = parse_args()
     if args.list_devices:
@@ -387,15 +626,18 @@ def main() -> None:
         block_size=args.block_size,
         window_seconds=args.analysis_window,
     )
+    device = normalize_device_arg(args.device)
     http_port = args.http_port or None
     service = RealtimeBeatService(
-        device=args.device,
+        device=device,
         settings=settings,
         http_host=args.http_host,
         http_port=http_port,
         stdout_updates=not args.no_stdout,
         analysis_interval=args.analysis_interval,
         silence_threshold=args.silence_threshold,
+        speech_ratio_threshold=args.speech_ratio_threshold,
+        music_score_threshold=args.music_score_threshold,
         ui_enabled=not args.disable_ui,
     )
     service.start()

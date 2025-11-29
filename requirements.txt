@@ -3,3 +3,4 @@ numpy>=1.23
 sounddevice>=0.4
 librosa>=0.10
 soundfile>=0.12
+webrtcvad>=2.0
